@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WT32-SC01 Radar NVS Configurator</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --card: #161b22;
+      --border: #30363d;
+      --accent: #00d26a;
+      --text: #c9d1d9;
+      --text-bright: #ffffff;
+      --danger: #f85149;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      justify-content: center;
+      padding: 30px 15px;
+    }
+    .container {
+      width: 100%;
+      max-width: 580px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 24px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+    }
+    h2 { color: var(--text-bright); margin-bottom: 6px; font-size: 1.3rem; }
+    p.subtitle { font-size: 0.85rem; color: #8b949e; margin-bottom: 20px; }
+    
+    .status-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 14px;
+      background: #090d13;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      margin-bottom: 20px;
+      font-size: 0.85rem;
+    }
+    .badge {
+      display: inline-block;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--danger);
+      margin-right: 6px;
+    }
+    .badge.connected { background: var(--accent); }
+
+    .form-group { margin-bottom: 16px; }
+    label { display: block; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.5px; color: #8b949e; margin-bottom: 6px; }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      background: #0d1117;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text-bright);
+      font-family: monospace;
+      font-size: 0.95rem;
+    }
+    input:focus { border-color: var(--accent); outline: none; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+
+    .btn-row { display: flex; gap: 10px; margin-top: 24px; }
+    button {
+      flex: 1;
+      padding: 11px;
+      border: none;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 0.9rem;
+      cursor: pointer;
+      transition: opacity 0.2s;
+    }
+    button:disabled { opacity: 0.35; cursor: not-allowed; }
+    .btn-connect { background: #238636; color: #fff; }
+    .btn-save { background: #1f6feb; color: #fff; }
+    .btn-read { background: #30363d; color: #c9d1d9; }
+    .btn-reboot { background: #da3633; color: #fff; flex: 0.5; }
+
+    .terminal {
+      margin-top: 20px;
+      background: #000;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      font-size: 0.75rem;
+      font-family: "SFMono-Regular", Consolas, monospace;
+      color: #39d353;
+      height: 140px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+
+<div class="container">
+  <h2>WT32-SC01 Setup Console</h2>
+  <p class="subtitle">Direct Web Serial NVS Flash Manager</p>
+
+  <div class="status-bar">
+    <div><span class="badge" id="dot"></span><span id="connLabel">Disconnected</span></div>
+    <button id="btnConnect" class="btn-connect" onclick="toggleConnect()" style="flex:0; padding:6px 14px;">Connect</button>
+  </div>
+
+  <div class="form-group">
+    <label>Wi-Fi SSID</label>
+    <input type="text" id="ssid" placeholder="Network SSID">
+  </div>
+
+  <div class="form-group">
+    <label>Wi-Fi Password</label>
+    <input type="password" id="pass" placeholder="Network Password">
+  </div>
+
+  <div class="grid-2">
+    <div class="form-group">
+      <label>Home Latitude (°N)</label>
+      <input type="number" step="0.0001" id="lat" placeholder="9.94">
+    </div>
+    <div class="form-group">
+      <label>Home Longitude (°E)</label>
+      <input type="number" step="0.0001" id="lon" placeholder="76.35">
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="form-group">
+      <label>Default Range (10, 25, 50, 100)</label>
+      <input type="number" id="range" placeholder="50">
+    </div>
+    <div class="form-group">
+      <label>Backlight Brightness (30-255)</label>
+      <input type="number" id="bright" placeholder="230">
+    </div>
+  </div>
+
+  <div class="btn-row">
+    <button id="btnRead" class="btn-read" onclick="requestConfig()" disabled>Read NVS</button>
+    <button id="btnSave" class="btn-save" onclick="sendConfig()" disabled>Flash & Save</button>
+    <button id="btnReboot" class="btn-reboot" onclick="sendCmd('REBOOT')" disabled>Reboot</button>
+  </div>
+
+  <div class="terminal" id="logBox">// Output logs will appear here...&#10;</div>
+</div>
+
+<script>
+  let port = null;
+  let reader = null;
+  let readableStreamClosed = null;
+  let keepReading = false;
+  let inBuffer = "";
+
+  const logBox = document.getElementById("logBox");
+  function log(msg) {
+    logBox.textContent += msg + "\n";
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+
+  async function toggleConnect() {
+    if (port) {
+      await disconnect();
+    } else {
+      await connect();
+    }
+  }
+
+  async function connect() {
+    if (!("serial" in navigator)) {
+      alert("Web Serial API is not supported in this browser. Please use Chrome, Edge, or Opera.");
+      return;
+    }
+    try {
+      port = await navigator.serial.requestPort();
+      await port.open({ baudRate: 115200 });
+
+      document.getElementById("dot").classList.add("connected");
+      document.getElementById("connLabel").innerText = "Connected (115200)";
+      document.getElementById("btnConnect").innerText = "Disconnect";
+      document.getElementById("btnConnect").style.background = "#30363d";
+      document.getElementById("btnRead").disabled = false;
+      document.getElementById("btnSave").disabled = false;
+      document.getElementById("btnReboot").disabled = false;
+
+      keepReading = true;
+      readSerial();
+      log("[CONNECTED] Device attached.");
+      
+      setTimeout(requestConfig, 400);
+    } catch (err) {
+      log("[ERROR] " + err);
+    }
+  }
+
+  async function disconnect() {
+    keepReading = false;
+    try {
+      if (reader) {
+        await reader.cancel();
+        reader.releaseLock();
+        reader = null;
+      }
+      if (readableStreamClosed) {
+        await readableStreamClosed.catch(() => {});
+        readableStreamClosed = null;
+      }
+      if (port) {
+        await port.close();
+        port = null;
+      }
+    } catch (err) {
+      console.error(err);
+    }
+
+    document.getElementById("dot").classList.remove("connected");
+    document.getElementById("connLabel").innerText = "Disconnected";
+    document.getElementById("btnConnect").innerText = "Connect";
+    document.getElementById("btnConnect").style.background = "#238636";
+    document.getElementById("btnRead").disabled = true;
+    document.getElementById("btnSave").disabled = true;
+    document.getElementById("btnReboot").disabled = true;
+    log("[DISCONNECTED]");
+  }
+
+  async function readSerial() {
+    const textDecoder = new TextDecoderStream();
+    readableStreamClosed = port.readable.pipeTo(textDecoder.writable);
+    reader = textDecoder.readable.getReader();
+
+    try {
+      while (keepReading) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) {
+          inBuffer += value;
+          let lines = inBuffer.split("\n");
+          inBuffer = lines.pop();
+          for (let line of lines) {
+            line = line.trim();
+            if (line.length > 0) handleLine(line);
+          }
+        }
+      }
+    } catch (err) {
+      if (keepReading) log("[STREAM ERROR] " + err);
+    } finally {
+      if (reader) {
+        reader.releaseLock();
+        reader = null;
+      }
+    }
+  }
+
+  function handleLine(line) {
+    log("<< " + line);
+    if (line.startsWith("{") && line.endsWith("}")) {
+      try {
+        const data = JSON.parse(line);
+        if (data.ssid !== undefined) document.getElementById("ssid").value = data.ssid;
+        if (data.pass !== undefined) document.getElementById("pass").value = data.pass;
+        if (data.lat !== undefined) document.getElementById("lat").value = data.lat;
+        if (data.lon !== undefined) document.getElementById("lon").value = data.lon;
+        if (data.range !== undefined) document.getElementById("range").value = data.range;
+        if (data.bright !== undefined) document.getElementById("bright").value = data.bright;
+        log("[OK] Config loaded into form.");
+      } catch (e) {
+        log("[PARSE FAIL] Invalid JSON received.");
+      }
+    }
+  }
+
+  async function sendCmd(cmd) {
+    if (!port || !port.writable) return;
+    const writer = port.writable.getWriter();
+    const encoder = new TextEncoder();
+    try {
+      await writer.write(encoder.encode(cmd + "\n"));
+      log(">> " + cmd);
+    } catch (err) {
+      log("[WRITE ERROR] " + err);
+    } finally {
+      writer.releaseLock();
+    }
+  }
+
+  function requestConfig() {
+    sendCmd("GET_CFG");
+  }
+
+  function sendConfig() {
+    const cfg = {
+      cmd: "SET_CFG",
+      ssid: document.getElementById("ssid").value,
+      pass: document.getElementById("pass").value,
+      lat: parseFloat(document.getElementById("lat").value),
+      lon: parseFloat(document.getElementById("lon").value),
+      range: parseInt(document.getElementById("range").value),
+      bright: parseInt(document.getElementById("bright").value)
+    };
+    sendCmd(JSON.stringify(cfg));
+  }
+</script>
+</body>
+</html>

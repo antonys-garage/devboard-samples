@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WT32-SC01 Video Sender</title>
+<style>
+  :root{--bg:#121212;--card:#1e1e1e;--fg:#eee;--mut:#999;--g:#1db954;--r:#e5484d}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--fg);font:15px system-ui,sans-serif;padding:20px;max-width:900px;margin:auto}
+  h1{font-size:22px;margin:0 0 4px} .sub{color:var(--mut);margin-bottom:18px}
+  .card{background:var(--card);border-radius:12px;padding:16px;margin-bottom:14px}
+  .card h2{font-size:14px;margin:0 0 10px;color:var(--g);text-transform:uppercase;letter-spacing:.05em}
+  .row{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:8px 0}
+  label{color:var(--mut);font-size:13px;display:flex;flex-direction:column;gap:4px}
+  select,input[type=number],input[type=file]{background:#2a2a2a;color:var(--fg);border:1px solid #333;border-radius:6px;padding:6px}
+  button{background:var(--g);color:#000;border:0;border-radius:20px;padding:9px 18px;font-weight:600;cursor:pointer}
+  button:disabled{background:#333;color:#777;cursor:not-allowed} button.sec{background:#2f2f2f;color:var(--fg)} button.stop{background:var(--r);color:#fff}
+  progress{width:100%;height:10px} .stat{color:var(--mut);font-size:13px;margin-top:6px}
+  .warn{color:#f5a524} .err{color:var(--r)} .ok{color:var(--g)}
+  canvas{width:100%;max-width:480px;border-radius:8px;background:#000;display:block;margin-top:8px}
+</style></head><body>
+<h1>WT32-SC01 Video Sender</h1>
+<div class="sub">Convert a video to MJPEG in your browser and send it to the board over USB serial. No audio.</div>
+
+<div class="card"><h2>1 · Video</h2>
+  <input type="file" id="file" accept="video/*">
+  <div class="row">
+    <label>Frame rate<select id="fps"><option>8</option><option>10</option><option selected>12</option><option>15</option></select></label>
+    <label>JPEG quality<input type="number" id="q" min="0.3" max="0.95" step="0.05" value="0.6"></label>
+    <label>Fit<select id="fit"><option value="cover">Fill (crop)</option><option value="contain">Fit (black bars)</option></select></label>
+    <label>Max seconds<input type="number" id="maxs" min="1" max="600" value="30"></label>
+  </div>
+  <button id="convert" disabled>Convert</button>
+  <progress id="cprog" value="0" max="1" hidden></progress>
+  <div class="stat" id="cstat"></div>
+  <canvas id="cv" width="480" height="320"></canvas>
+  <video id="v" muted playsinline style="display:none"></video>
+</div>
+
+<div class="card"><h2>2 · Device</h2>
+  <div class="row">
+    <label>Baud (must match firmware)<select id="baud"><option>921600</option><option>1500000</option><option>2000000</option></select></label>
+    <button id="connect">Connect</button>
+    <span id="dstat" class="stat">Not connected</span>
+  </div>
+</div>
+
+<div class="card"><h2>3 · Play</h2>
+  <div class="row">
+    <button id="stream" disabled>▶ Stream now</button>
+    <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" id="loop" checked> loop</label>
+    <button id="upload" class="sec" disabled>⬆ Upload to board &amp; loop</button>
+    <button id="playstored" class="sec" disabled>Play stored</button>
+    <button id="stop" class="stop" disabled>■ Stop</button>
+  </div>
+  <progress id="pprog" value="0" max="1" hidden></progress>
+  <div class="stat" id="pstat"></div>
+</div>
+
+<script>
+const W=480,H=320;
+const $=id=>document.getElementById(id);
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const once=(el,ev)=>new Promise(r=>el.addEventListener(ev,r,{once:true}));
+const cv=$('cv'),ctx=cv.getContext('2d'),v=$('v');
+let frames=[],fps=12,port=null,writer=null,reader=null,sent=0,acked=0,naked=0,nakCode=0,stopFlag=false,busy=false;
+let pendingQuery=false,infoNeed=0,infoBuf=[],freeBytes=null;
+const ERR={0x11:'Board has no usable FATFS partition. In Arduino IDE set Tools > Partition Scheme to one with FATFS, then re-flash.',
+0x12:'Board storage is full. Lower fps / quality / max seconds, or use a bigger FATFS partition.',
+0x13:'Flash write failed on the board (storage full or flash problem).',
+0x14:'A frame was not received cleanly (baud mismatch or too-fast link). Check baud, try a lower baud.',
+0x15:'Device reported an error.',0x16:'No video stored on the board yet.'};
+const devErr=()=>new Error(ERR[nakCode]||'Device reported an error');
+
+if(!('serial' in navigator)){ $('dstat').textContent='Web Serial not supported - use Chrome or Edge on desktop'; $('dstat').className='stat err'; $('connect').disabled=true; }
+
+$('file').onchange=()=>{ $('convert').disabled=!$('file').files.length; frames=[]; updButtons(); };
+
+function drawFrame(){
+  const vw=v.videoWidth,vh=v.videoHeight;
+  const s=$('fit').value==='cover'?Math.max(W/vw,H/vh):Math.min(W/vw,H/vh);
+  const dw=vw*s,dh=vh*s;
+  ctx.fillStyle='#000'; ctx.fillRect(0,0,W,H);
+  ctx.drawImage(v,(W-dw)/2,(H-dh)/2,dw,dh);
+}
+const toJpeg=(q)=>new Promise(r=>cv.toBlob(r,'image/jpeg',q));
+
+$('convert').onclick=async()=>{
+  if(busy) return; busy=true; updButtons();
+  try{
+    fps=+$('fps').value; let q=+$('q').value;
+    v.src=URL.createObjectURL($('file').files[0]);
+    await once(v,'loadedmetadata');
+    const dur=Math.min(v.duration,+$('maxs').value), n=Math.floor(dur*fps);
+    frames=[]; $('cprog').hidden=false; $('cprog').max=n;
+    for(let i=0;i<n;i++){
+      const t=Math.min(i/fps,v.duration-0.05);
+      if(Math.abs(v.currentTime-t)>0.001){ v.currentTime=t; await once(v,'seeked'); }
+      drawFrame();
+      let qq=q, blob=await toJpeg(qq);
+      while(blob.size>28000 && qq>0.2){ qq-=0.1; blob=await toJpeg(qq); }   // firmware limit 30000 B
+      frames.push(new Uint8Array(await blob.arrayBuffer()));
+      $('cprog').value=i+1;
+      if(i%5===0) $('cstat').textContent=`Converting ${i+1}/${n}`;
+    }
+    showStats();
+  }catch(e){ $('cstat').textContent='Convert failed: '+e.message; $('cstat').className='stat err'; }
+  busy=false; updButtons();
+};
+
+function showStats(){
+  const total=frames.reduce((a,f)=>a+f.length,0), avg=total/frames.length;
+  const need=avg*fps, have=(+$('baud').value)/10*0.8;
+  let msg=`${frames.length} frames · ${(total/1048576).toFixed(2)} MB · avg ${(avg/1024).toFixed(1)} KB/frame · needs ~${(need/1024).toFixed(0)} KB/s (link ~${(have/1024).toFixed(0)} KB/s)`;
+  $('cstat').className='stat';
+  if(need>have){ msg+=' — link too slow: it will skip frames when streaming. Lower fps/quality or raise baud.'; $('cstat').className='stat warn'; }
+  $('cstat').textContent=msg;
+}
+
+// ---------------- Serial ----------------
+function pkt(type,payload=new Uint8Array(0)){
+  const b=new Uint8Array(7+payload.length);
+  b[0]=0xAA;b[1]=0x55;b[2]=type.charCodeAt(0);
+  new DataView(b.buffer).setUint32(3,payload.length,true);
+  b.set(payload,7); return b;
+}
+async function send(type,payload){ await writer.write(pkt(type,payload)); sent++; }
+async function waitWindow(maxOutstanding,timeout=4000){
+  const t0=performance.now();
+  while(sent-acked>maxOutstanding){
+    if(naked) throw devErr();
+    if(performance.now()-t0>timeout) throw new Error('Device stopped responding');
+    await sleep(1);
+  }
+  if(naked) throw devErr();
+}
+async function readLoop(){
+  try{ while(true){ const {value,done}=await reader.read(); if(done)break;
+    for(const b of value){
+      if(infoNeed>0){ infoBuf.push(b); if(--infoNeed===0){ freeBytes=new DataView(new Uint8Array(infoBuf).buffer).getUint32(0,true); infoBuf=[]; acked++; } continue; }
+      if(b===0x06){ if(pendingQuery){ pendingQuery=false; infoNeed=4; } else acked++; }
+      else if(b>=0x11 && b<=0x16){ naked++; nakCode=b; }
+    } } }catch(e){}
+}
+
+$('connect').onclick=async()=>{
+  try{
+    if(port){ await disconnect(); return; }
+    port=await navigator.serial.requestPort();
+    await port.open({baudRate:+$('baud').value,bufferSize:65536});
+    writer=port.writable.getWriter(); reader=port.readable.getReader(); readLoop();
+    $('dstat').textContent='Waiting for board to boot...'; $('dstat').className='stat';
+    await sleep(2000);                       // opening the port resets the ESP32
+    sent=acked=naked=0;
+    await send('H'); await waitWindow(0,2000);
+    pendingQuery=true; freeBytes=null; await send('Q'); await waitWindow(0,2000);
+    const fb=freeBytes===null?'':(freeBytes>0?` · board storage free: ${(freeBytes/1048576).toFixed(2)} MB`:' · NO storage (wrong partition scheme - streaming only)');
+    $('dstat').textContent='Connected @ '+$('baud').value+fb; $('dstat').className=(freeBytes===0?'stat warn':'stat ok');
+    $('connect').textContent='Disconnect';
+  }catch(e){
+    $('dstat').textContent='Connect failed: '+e.message+' (check baud matches firmware, close other serial monitors)';
+    $('dstat').className='stat err'; await disconnect(true);
+  }
+  updButtons();
+};
+async function disconnect(quiet){
+  try{ stopFlag=true; reader&&await reader.cancel().catch(()=>{}); reader&&reader.releaseLock(); writer&&writer.releaseLock(); port&&await port.close(); }catch(e){}
+  port=writer=reader=null; $('connect').textContent='Connect';
+  if(!quiet){ $('dstat').textContent='Not connected'; $('dstat').className='stat'; }
+  updButtons();
+}
+
+// ---------------- Playback ----------------
+async function run(fn){
+  if(busy) return; busy=true; stopFlag=false; naked=0; updButtons();
+  try{ await fn(); }catch(e){ $('pstat').textContent=e.message; $('pstat').className='stat err'; }
+  busy=false; updButtons();
+}
+function preview(i){
+  const img=new Blob([frames[i]],{type:'image/jpeg'}); const u=URL.createObjectURL(img);
+  const im=new Image(); im.onload=()=>{ctx.drawImage(im,0,0);URL.revokeObjectURL(u)}; im.src=u;
+}
+
+$('stream').onclick=()=>run(async()=>{
+  $('pstat').className='stat'; $('pprog').hidden=false; $('pprog').max=frames.length;
+  let sentFrames=0,skipped=0;
+  do{
+    const t0=performance.now(); let i=0;
+    while(i<frames.length && !stopFlag){
+      const due=Math.floor((performance.now()-t0)*fps/1000);
+      if(due>i){ skipped+=due-i; i=due; }         // behind real time: skip frames
+      if(i>=frames.length) break;
+      const wait=i*1000/fps-(performance.now()-t0);
+      if(wait>1) await sleep(wait);
+      await waitWindow(1);
+      await send('S',frames[i]); sentFrames++;
+      if(i%3===0) preview(i);
+      $('pprog').value=i; i++;
+      $('pstat').textContent=`Streaming · sent ${sentFrames} · skipped ${skipped}`;
+    }
+  }while($('loop').checked && !stopFlag);
+  await waitWindow(0).catch(()=>{});
+  $('pstat').textContent='Stream finished'; $('pprog').hidden=true;
+});
+
+$('upload').onclick=()=>run(async()=>{
+  $('pstat').className='stat';
+  const total=frames.reduce((a,f)=>a+f.length+4,0);
+  if(freeBytes===0) throw new Error(ERR[0x11]);
+  if(freeBytes!==null && total+8192>freeBytes) throw new Error(`Video is ${(total/1048576).toFixed(2)} MB but the board has only ${(freeBytes/1048576).toFixed(2)} MB free. Lower fps / quality / max seconds, or pick a bigger FATFS partition.`); $('pprog').hidden=false; $('pprog').max=frames.length;
+  await send('B',new Uint8Array([fps])); await waitWindow(0);
+  for(let i=0;i<frames.length && !stopFlag;i++){
+    await send('A',frames[i]); await waitWindow(0,8000);
+    $('pprog').value=i+1; $('pstat').textContent=`Uploading ${i+1}/${frames.length}`;
+    if(i%5===0) preview(i);
+  }
+  if(stopFlag){ await send('X'); throw new Error('Upload cancelled'); }
+  await send('E'); await waitWindow(0);
+  $('pstat').textContent='Done - the board now loops the video by itself, and replays it on every power-up.';
+  $('pstat').className='stat ok'; $('pprog').hidden=true;
+});
+
+$('playstored').onclick=()=>run(async()=>{ await send('P'); await waitWindow(0); $('pstat').textContent='Playing stored video on board'; });
+$('stop').onclick=async()=>{ stopFlag=true; if(writer && !busy){ await send('X'); } else { await sleep(200); try{ await send('X'); }catch(e){} } };
+
+function updButtons(){
+  const conn=!!port, have=frames.length>0;
+  $('convert').disabled=busy||!$('file').files.length;
+  $('stream').disabled=busy||!conn||!have;
+  $('upload').disabled=busy||!conn||!have;
+  $('playstored').disabled=busy||!conn;
+  $('stop').disabled=!conn;
+}
+updButtons();
+</script></body></html>
